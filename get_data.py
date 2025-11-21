@@ -10,6 +10,7 @@ Install dependencies: pip install -r requirements.txt
 
 import json
 import sys
+from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -22,34 +23,24 @@ except ImportError:
     sys.exit(1)
 
 
-def get_credentials() -> Tuple[str, str]:
-    """Get Strava API credentials from file or user input.
+def get_credentials(client_id: str = None, client_secret: str = None) -> Tuple[str, str]:
+    """Get Strava API credentials from parameters or user input.
+    
+    Args:
+        client_id: Optional client ID (for production use)
+        client_secret: Optional client secret (for production use)
     
     Returns:
         Tuple of (client_id, client_secret)
     """
-    credentials_file = Path("credentials.json")
+    # Use provided credentials if available (for production/web app use)
+    if client_id and client_secret:
+        return client_id, client_secret
     
-    if credentials_file.exists():
-        try:
-            with open(credentials_file, "r") as f:
-                credentials = json.load(f)
-                return credentials["client_id"], credentials["client_secret"]
-        except (KeyError, json.JSONDecodeError) as e:
-            print(f"Error reading credentials file: {e}")
-    
-    # Prompt for credentials if file doesn't exist or is invalid
+    # Prompt for credentials if not provided (for local/CLI use)
     print("Please provide your Strava API credentials:")
     client_id = input("Client ID: ").strip()
     client_secret = input("Client Secret: ").strip()
-    
-    # Save credentials for future use
-    try:
-        with open(credentials_file, "w") as f:
-            json.dump({"client_id": client_id, "client_secret": client_secret}, f, indent=2)
-        print(f"Credentials saved to {credentials_file}")
-    except IOError as e:
-        print(f"Warning: Could not save credentials: {e}")
     
     return client_id, client_secret
 
@@ -100,17 +91,21 @@ def get_authorized_client(client_id: str, client_secret: str, redirect_uri: str)
         sys.exit(1)
 
 
-def fetch_activities(client: Client, limit: Optional[int] = None) -> pd.DataFrame:
-    """Fetch activities from Strava API.
+def fetch_activities(client: Client, limit: Optional[int] = None, since_date=None) -> pd.DataFrame:
+    """Fetch activities from Strava API for 2025 only.
     
     Args:
         client: Authenticated Strava client
         limit: Maximum number of activities to fetch (None for all)
+        since_date: Only fetch activities after this date (for incremental updates)
         
     Returns:
-        DataFrame containing activity data
+        DataFrame containing activity data from 2025
     """
-    print("Fetching activities from Strava...")
+    if since_date:
+        print(f"Fetching new 2025 activities since {since_date}...")
+    else:
+        print("Fetching all 2025 activities from Strava...")
     
     try:
         activities = client.get_activities(limit=limit)
@@ -118,6 +113,14 @@ def fetch_activities(client: Client, limit: Optional[int] = None) -> pd.DataFram
         
         for i, activity in enumerate(activities, 1):
             if activity is None:
+                continue
+            
+            # Skip activities not from 2025
+            if activity.start_date_local.year != 2025:
+                continue
+                
+            # Skip activities older than since_date (for incremental updates)
+            if since_date and activity.start_date_local.date() <= since_date:
                 continue
                 
             # Convert duration to minutes immediately
@@ -136,21 +139,29 @@ def fetch_activities(client: Client, limit: Optional[int] = None) -> pd.DataFram
                     except (ValueError, TypeError):
                         duration_min = 0
             
-            # Format location as string
+            # Extract coordinates for mapping
+            start_lat = None
+            start_lng = None
             location = None
+            
             if activity.start_latlng:
                 try:
                     # Handle LatLon object with .lat and .lon attributes
                     if hasattr(activity.start_latlng, 'lat') and hasattr(activity.start_latlng, 'lon'):
-                        location = f"({activity.start_latlng.lat:.6f}, {activity.start_latlng.lon:.6f})"
+                        start_lat = float(activity.start_latlng.lat)
+                        start_lng = float(activity.start_latlng.lon)
+                        location = f"({start_lat:.6f}, {start_lng:.6f})"
                     # Handle list/tuple format [lat, lon]
                     elif len(activity.start_latlng) >= 2:
-                        location = f"({activity.start_latlng[0]:.6f}, {activity.start_latlng[1]:.6f})"
-                except (AttributeError, TypeError, IndexError):
+                        start_lat = float(activity.start_latlng[0])
+                        start_lng = float(activity.start_latlng[1])
+                        location = f"({start_lat:.6f}, {start_lng:.6f})"
+                except (AttributeError, TypeError, IndexError, ValueError):
                     location = str(activity.start_latlng)
             
             row = {
                 "id": activity.id,
+                "name": activity.name if hasattr(activity, 'name') and activity.name else None,
                 "date": activity.start_date_local.date(),
                 "time_of_day": activity.start_date_local.time(),
                 "type": str(activity.sport_type) if activity.sport_type else "Unknown",
@@ -160,6 +171,8 @@ def fetch_activities(client: Client, limit: Optional[int] = None) -> pd.DataFram
                 "elevation_gain_m": float(activity.total_elevation_gain) if activity.total_elevation_gain else 0,
                 "avg_heart_rate_bpm": activity.average_heartrate,
                 "start_location": location,
+                "start_lat": start_lat,
+                "start_lng": start_lng,
                 "kudos_count": activity.kudos_count or 0,
             }
             data.append(row)
@@ -180,7 +193,7 @@ def fetch_activities(client: Client, limit: Optional[int] = None) -> pd.DataFram
         return pd.DataFrame()
         
     df = pd.DataFrame(data)
-    print(f"Successfully fetched {len(df)} activities")
+    print(f"Successfully fetched {len(df)} activities from 2025")
 
     # Convert speed to pace (min/km) for running activities
     if not df.empty:
@@ -211,18 +224,9 @@ def fetch_calories(client: Client, df: pd.DataFrame) -> pd.DataFrame:
     """
     if df.empty:
         return df
-        
-    calories_file = Path("strava_data_calories.csv")
     
-    # Load existing calories data
-    if calories_file.exists():
-        try:
-            df_calories = pd.read_csv(calories_file)
-        except Exception as e:
-            print(f"Warning: Could not read calories file: {e}")
-            df_calories = pd.DataFrame(columns=["id", "calories_kcal"])
-    else:
-        df_calories = pd.DataFrame(columns=["id", "calories_kcal"])
+    # Create empty calories DataFrame (no file persistence in production)
+    df_calories = pd.DataFrame(columns=["id", "calories_kcal"])
     
     # Filter activities that support calories (Run, Ride, etc.)
     calorie_activities = df[df["type"].isin(["Run", "Ride", "VirtualRide", "Swim"])].copy()
@@ -267,70 +271,77 @@ def fetch_calories(client: Client, df: pd.DataFrame) -> pd.DataFrame:
             print(f"Error fetching activity {activity_id}: {e}")
             new_calories_data.append({"id": activity_id, "calories_kcal": None})
     
-    # Save new calories data
+    # Process new calories data (no file saving in production)
     if new_calories_data:
         df_new_calories = pd.DataFrame(new_calories_data)
         df_calories = pd.concat([df_calories, df_new_calories], ignore_index=True)
         df_calories = df_calories.drop_duplicates(subset=["id"], keep="last")
-        
-        try:
-            df_calories.to_csv(calories_file, index=False)
-            print(f"Saved calories data to {calories_file}")
-        except Exception as e:
-            print(f"Warning: Could not save calories data: {e}")
+        print(f"Processed calories data for {len(new_calories_data)} activities")
     
     return df.merge(df_calories, on="id", how="left")
 
 
-def main():
-    """Main function to orchestrate Strava data fetching."""
-    print("Strava Activity Data Fetcher")
-    print("===========================\n")
+def fetch_strava_data_for_streamlit(client_id: str, client_secret: str, redirect_uri: str = "http://localhost") -> pd.DataFrame:
+    """Fetch Strava data for Streamlit app (no file persistence).
     
+    Args:
+        client_id: Strava API client ID
+        client_secret: Strava API client secret
+        redirect_uri: OAuth redirect URI
+    
+    Returns:
+        DataFrame with complete activity data
+    """
     # Get credentials and authenticate
-    client_id, client_secret = get_credentials()
-    redirect_uri = "http://localhost"
     client = get_authorized_client(client_id, client_secret, redirect_uri)
     
-    # Fetch activity data
+    # Fetch activity data (all 2025 activities)
     df = fetch_activities(client)
     
     if df.empty:
-        print("No activities to process. Exiting.")
+        print("No activities found for 2025.")
+        return pd.DataFrame()
+    
+    print(f"\n✓ Fetched {len(df)} activities")
+    
+    # Fetch and merge calories data (optional, in-memory only)
+    print("Processing calories data...")
+    df_with_calories = fetch_calories(client, df)
+    
+    print(f"✓ Complete data processed: {len(df_with_calories)} activities")
+    return df_with_calories
+
+
+def main():
+    """Main function for CLI usage (legacy support)."""
+    print("Strava 2025 Year-End Data Fetcher")
+    print("=================================\n")
+    
+    # Get credentials and fetch data
+    client_id, client_secret = get_credentials()
+    df = fetch_strava_data_for_streamlit(client_id, client_secret)
+    
+    if df.empty:
+        print("No data to save.")
         return
     
-    # Save basic activity data
+    # Save to CSV for CLI usage
     output_file = Path("strava_data.csv")
     try:
         df.to_csv(output_file, index=False)
-        print(f"\n✓ Basic activity data saved to {output_file}")
-    except Exception as e:
-        print(f"Error saving basic data: {e}")
-        return
-    
-    # Fetch and merge calories data
-    print("\nProcessing calories data...")
-    df_with_calories = fetch_calories(client, df)
-    
-    # Save complete data
-    try:
-        df_with_calories.to_csv(output_file, index=False)
-        print(f"\n✓ Complete data saved to {output_file}")
-        print(f"✓ Total activities: {len(df_with_calories)}")
+        print(f"\n✓ Data saved to {output_file}")
+        print(f"✓ Total activities: {len(df)}")
         
         # Display summary statistics
-        if not df_with_calories.empty:
+        if not df.empty:
             print("\nActivity Summary:")
             print("-" * 20)
-            activity_counts = df_with_calories["type"].value_counts()
+            activity_counts = df["type"].value_counts()
             for activity_type, count in activity_counts.head().items():
                 print(f"{activity_type}: {count}")
                 
-    except PermissionError:
-        print(f"\nError: Cannot write to {output_file}")
-        print("Please close the file if it's open in another application.")
     except Exception as e:
-        print(f"Error saving complete data: {e}")
+        print(f"Error saving data: {e}")
 
 
 if __name__ == "__main__":
